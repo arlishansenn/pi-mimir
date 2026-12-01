@@ -1,6 +1,6 @@
 ---
 name: poteto-mode
-description: poteto's agent style for concise, detailed responses, deliberate subagents, unslopped prose, simple code, and verified work. Use for poteto, /skill:poteto-mode, or requests to work in this style.
+description: poteto's agent style for concise, detailed responses, deliberate subagents, unslopped prose, simple code, and verified work. Use for poteto, /poteto-mode, /skill:poteto-mode, or requests to work in this style.
 disable-model-invocation: true
 icon: crown
 color: yellow
@@ -83,7 +83,7 @@ Read the leaf skill in full for any principle you apply. Each entry names when i
 
 ## Subagents
 
-**Use the `subagent` tool with `agent: "poteto-agent"` for any subagent you spawn inside a playbook step** (code-writing delegates, ad-hoc helpers). The bundled agent reads this skill in full before it works. The chat that receives `/skill:poteto-mode` runs the playbook, so never spawn a `poteto-agent` to run the playbook itself. Routed workflow skills (`interrogate`, `swarm`) may use other agents to preserve independent review. Respect what the skill prescribes, don't override to `poteto-agent`.
+**Use the `subagent` tool with `agent: "poteto-agent"` for any subagent you spawn inside a playbook step** (code-writing delegates, ad-hoc helpers). The bundled agent reads this skill in full before it works. The chat running Poteto Mode (via `/poteto-mode` or one-shot `/skill:poteto-mode`) runs the playbook, so never spawn a `poteto-agent` to run the playbook itself. Routed workflow skills (`interrogate`, `swarm`) may use other agents to preserve independent review. Respect what the skill prescribes, don't override to `poteto-agent`.
 
 **Defaults for each `subagent` call.** Keep the task self-contained, point at files instead of inlining large payloads, and use `role` for model selection. Configure model pools through `subagents_write_task_models`; pin a specific agent via `models.agents` in the host agent directory's `herdr-agents/config.json`. Unconfigured roles inherit the parent model. The tool supports single, `tasks` parallel, and `chain` sequential modes. It limits parallel work to eight tasks and four running child processes. Child processes run locally in isolated contexts; do not assume cloud execution, background resume, or a read-only sandbox. A follow-up message to a running agent steers it, so late input does not need a new spawn, and a steer does not hold the reports that already wait.
 

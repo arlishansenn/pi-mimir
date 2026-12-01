@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 Answer the user's question about pstack, hand them a prompt they can send, and link the file the answer came from. For a help question, don't start the work. The user asked how, and a pstack run spends real tokens, so let them send the prompt.
 
-A message that asks for work, such as "use pstack to fix this bug", is not a help question. Read [`poteto-mode`](../poteto-mode/SKILL.md), do the work under it, and mention once that sticky mode keeps it on.
+A message that asks for work, such as "use pstack to fix this bug", is not a help question. Read [`poteto-mode`](../poteto-mode/SKILL.md), do the work under it, and mention once that `/poteto-mode` keeps it on for the session.
 
 This file maps questions to the skills and guide pages that hold the answers. Those files own the details. Read the file you route to before you quote it, and trust it when it disagrees with this map. The links here point into the installed package, which the user may not be able to open, so give the user the file's public copy: `https://github.com/casualjim/pi-mimir/blob/main/packages/pi-pstack/` followed by its path.
 
@@ -51,12 +51,15 @@ The skills use the Agent Skills format, and every workflow skill delegates throu
 
 `/skill:poteto-mode` matches the task to a playbook, copies the playbook's steps into the todo list, and runs the other skills as the steps need them. A good prompt states the goal and how to tell it's done. It doesn't list skills, because a hand-written sequence tends to drop or reorder steps the playbook would keep. Read [`references/prompting.md`](references/prompting.md) before you help word one. the guide has examples.
 
-Whether `/skill:poteto-mode` stays on depends on how the user starts it:
+Whether Poteto Mode stays on depends on which command the user runs:
 
-- Enter on `/skill:poteto-mode` attaches the skill to one message. It fades as the chat moves on.
-- Saying "new task" keeps the mode attached to the new task only. Start each task with `/skill:poteto-mode`.
+- `/skill:poteto-mode [task]` is one-shot. It loads the skill for that prompt and leaves sticky mode on/off unchanged.
+- `/poteto-mode` or `/poteto-mode on` enables sticky mode for the session without starting a task.
+- `/poteto-mode <task>` enables sticky mode and starts `<task>`.
+- `/poteto-mode status` reports whether sticky mode is enabled without changing state.
+- `/poteto-mode off` disables sticky mode and stops future hub restoration.
 
-Mid-chat, "new task" makes the mode match a fresh playbook. `/skill:poteto-mode` already uses `poteto-agent` for the subagents its playbook steps spawn. To get the same style from a subagent of your own, spawn it with `agent: "poteto-agent"`.
+While sticky mode is on, the extension loads the full `poteto-mode` hub once whenever effective context lacks it, including after compaction, without adding repeated copies while it is retained. Mid-chat, "new task" makes the mode match a fresh playbook. Poteto Mode already uses `poteto-agent` for the subagents its playbook steps spawn. To get the same style from a subagent of your own, spawn it with `agent: "poteto-agent"`.
 
 ## Pick a skill
 
@@ -79,7 +82,7 @@ The default answer is `/skill:poteto-mode`, which runs most of the others when i
 | Get several attempts at one brief, merged into the best one | [`/arena`](../arena/SKILL.md) |
 | Run parallel checks over slices, or race workers, as cloud agents | [`/swarm`](../swarm/SKILL.md) |
 | Have different models review a diff and try to break it | [`/interrogate`](../interrogate/SKILL.md) |
-| Fix a bug test-first when a cheap local test exists | [`/tdd`](../tdd/SKILL.md) |
+| Reproduce a bug before fixing it, or build a feature one tested behavior at a time | [`/skill:tdd`](../tdd/SKILL.md) |
 | Apply TypeScript rules to `.ts` or `.tsx` work | [`/typescript-best-practices`](../typescript-best-practices/SKILL.md) |
 | Strip comments before review, using a reviewer that didn't write them | [`/no-comments`](../no-comments/SKILL.md) |
 | Clean AI tells out of prose | [`/unslop`](../unslop/SKILL.md) |
@@ -134,7 +137,7 @@ Principles are one-rule skills that `/skill:poteto-mode` reads and cites in its 
 
 | Symptom | Fix |
 |---|---|
-| The mode stopped applying after a few turns | Say "new task" to reattach it, or start each task with `/skill:poteto-mode`. |
+| The mode stopped applying after a few turns | Enable sticky mode with `/poteto-mode` so the full hub reloads once if compacted out, check state with `/poteto-mode status`, or run one-shot `/skill:poteto-mode`. |
 | A question got treated as the next step of the last task | Say "new task", or say the turn doesn't need the mode. |
 | A new model choice had no effect | Role-to-model routing applies to new subagent spawns. Check `subagents_write_task_models` took effect. |
 | Runs cost more than expected | See the cost paragraph under Get set up. |
