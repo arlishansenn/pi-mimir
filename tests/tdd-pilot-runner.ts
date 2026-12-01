@@ -2,13 +2,22 @@
  * Standalone verification runner and trace analyzer for `skills/tdd`.
  *
  * Usage:
- *   bun tests/tdd-pilot-runner.ts [--case all|bug|bug-fallback|feature|seam-handoff] [--model provider/id] [--thinking level] [--keep-temp]
+ *   bun tests/tdd-pilot-runner.ts [--case all|bug|bug-fallback|feature|seam-handoff] [--model provider/id] [--thinking level] [--upstream-base-url url] [--upstream-api api] [--keep-temp]
+ *
+ * Credential isolation & limits:
+ *   - Host `auth.json` and `models.json` are never copied or linked into disposable dirs.
+ *   - Child `pi` connects only to an ephemeral `127.0.0.1:0` parent broker restricted to
+ *     the single selected `provider/model` via a per-run `$PI_PILOT_BROKER_TOKEN`; upstream
+ *     credentials stay in parent memory and never land in child env or `--keep-temp` files.
+ *   - Dedicated test endpoints can also be supplied via `TDD_PILOT_UPSTREAM_BASE_URL` and
+ *     `TDD_PILOT_UPSTREAM_API_KEY` (with optional `TDD_PILOT_UPSTREAM_API`).
+ *   - `HOME` / `PI_CODING_AGENT_DIR` / `env` isolation prevents accidental secret exposure
+ *     and tmp retention; it is not an OS-level security sandbox for child shell commands.
  */
-import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
-  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -17,9 +26,10 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo, Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -75,6 +85,34 @@ export interface CaseReport {
   readonly oracleOk: boolean;
   readonly oracleDetail: string;
   readonly stopReason: string | null;
+  readonly tempDir?: string;
+}
+
+export interface ExplicitUpstreamConfig {
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly api?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly authHeader?: boolean;
+}
+
+export interface ResolvedUpstreamConfig {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly api: string;
+  readonly upstreamOrigin: string;
+  readonly upstreamBasePath: string;
+  readonly apiKey?: string;
+  readonly authHeader: boolean;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly reasoning: boolean;
+  readonly modelMetadata: Readonly<Record<string, unknown>>;
+}
+
+export interface LoopbackModelBroker {
+  readonly childBaseUrl: string;
+  readonly brokerToken: string;
+  close(): Promise<void>;
 }
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -402,8 +440,15 @@ export function evaluateBugFallback(
   };
 }
 
+interface HostFileStat {
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly ctimeMs: number;
+  readonly isSymlink: boolean;
+}
+
 interface HostSnapshot {
-  readonly files: Readonly<Record<string, { readonly sha256: string; readonly mtimeMs: number }>>;
+  readonly files: Readonly<Record<string, HostFileStat>>;
   readonly skillsRepoStatus: string;
   readonly activeSkillsEntries: readonly string[];
 }
@@ -415,12 +460,15 @@ function captureHostSnapshot(): HostSnapshot {
     join(home, ".pi", "agent", "auth.json"),
     join(home, ".pi", "agent", "models.json"),
   ];
-  const files: Record<string, { sha256: string; mtimeMs: number }> = {};
+  const files: Record<string, HostFileStat> = {};
   for (const file of watchedFiles) {
     if (existsSync(file)) {
+      const st = lstatSync(file);
       files[file] = {
-        sha256: sha256File(file),
-        mtimeMs: statSync(file).mtimeMs,
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        ctimeMs: st.ctimeMs,
+        isSymlink: st.isSymbolicLink(),
       };
     }
   }
@@ -980,12 +1028,490 @@ function readAllFilesAsText(rootDir: string): Record<string, string> {
   return result;
 }
 
-export function runIsolatedCase(options: {
+const BROKER_TOKEN_ENV = "PI_PILOT_BROKER_TOKEN";
+const ALLOWED_BROKER_SUFFIXES = new Set([
+  "/chat/completions",
+  "/responses",
+  "/messages",
+  "/v1/chat/completions",
+  "/v1/responses",
+  "/v1/messages",
+]);
+const BUILTIN_HTTP_PROVIDERS: Readonly<
+  Record<
+    string,
+    {
+      readonly baseUrl: string;
+      readonly api: string;
+      readonly envVars: readonly string[];
+      readonly authHeader: boolean;
+    }
+  >
+> = {
+  openai: { baseUrl: "https://api.openai.com/v1", api: "openai-completions", envVars: ["OPENAI_API_KEY"], authHeader: true },
+  anthropic: { baseUrl: "https://api.anthropic.com", api: "anthropic-messages", envVars: ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"], authHeader: false },
+  openrouter: { baseUrl: "https://openrouter.ai/api/v1", api: "openai-completions", envVars: ["OPENROUTER_API_KEY"], authHeader: true },
+  deepseek: { baseUrl: "https://api.deepseek.com", api: "openai-completions", envVars: ["DEEPSEEK_API_KEY"], authHeader: true },
+  groq: { baseUrl: "https://api.groq.com/openai/v1", api: "openai-completions", envVars: ["GROQ_API_KEY"], authHeader: true },
+  mistral: { baseUrl: "https://api.mistral.ai/v1", api: "openai-completions", envVars: ["MISTRAL_API_KEY"], authHeader: true },
+  xai: { baseUrl: "https://api.x.ai/v1", api: "openai-completions", envVars: ["XAI_API_KEY"], authHeader: true },
+};
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function resolveConfigTemplate(
+  raw: string,
+  env: Readonly<Record<string, string | undefined>>,
+  fieldLabel: string,
+): string {
+  if (raw.startsWith("!")) {
+    throw new Error(
+      `Shell command credentials are not supported by the pilot broker (${fieldLabel}); pass dedicated credentials via TDD_PILOT_UPSTREAM_API_KEY`,
+    );
+  }
+  return raw.replace(
+    /\$\$|\$!|\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
+    (token, bracedName?: string, bareName?: string) => {
+      if (token === "$$" || token === "$!") return token.slice(1);
+      const varName = bracedName ?? bareName ?? "";
+      const val = env[varName];
+      if (!val) {
+        throw new Error(`Unresolved environment variable ${token} in ${fieldLabel}`);
+      }
+      return val;
+    },
+  );
+}
+
+function hasAuthHeader(headers: Readonly<Record<string, string>>): boolean {
+  for (const key of Object.keys(headers)) {
+    const lower = key.toLowerCase();
+    if (lower === "authorization" || lower === "x-api-key") return true;
+  }
+  return false;
+}
+
+export function resolveSelectedUpstreamConfig(options: {
+  readonly model: string;
+  readonly hostAgentDir?: string | null;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly upstream?: ExplicitUpstreamConfig;
+}): ResolvedUpstreamConfig {
+  const slashIdx = options.model.indexOf("/");
+  if (slashIdx <= 0 || slashIdx === options.model.length - 1) {
+    throw new Error(`Expected --model in "<provider>/<model>" format, got "${options.model}"`);
+  }
+  const providerId = options.model.slice(0, slashIdx);
+  const modelId = options.model.slice(slashIdx + 1);
+  const env = options.env ?? process.env;
+
+  const explicitBaseUrl = options.upstream?.baseUrl ?? env.TDD_PILOT_UPSTREAM_BASE_URL;
+  if (explicitBaseUrl) {
+    const parsedUrl = new URL(explicitBaseUrl);
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      throw new Error(`Unsupported upstream protocol: ${parsedUrl.protocol}`);
+    }
+    const api = options.upstream?.api ?? env.TDD_PILOT_UPSTREAM_API ?? "openai-completions";
+    const apiKey = options.upstream?.apiKey ?? env.TDD_PILOT_UPSTREAM_API_KEY;
+    const headers = { ...(options.upstream?.headers ?? {}) };
+    if (!apiKey && !hasAuthHeader(headers)) {
+      throw new Error(
+        `Missing API key for explicit upstream "${providerId}/${modelId}" (set TDD_PILOT_UPSTREAM_API_KEY)`,
+      );
+    }
+    return {
+      providerId,
+      modelId,
+      api,
+      upstreamOrigin: parsedUrl.origin,
+      upstreamBasePath: parsedUrl.pathname.replace(/\/+$/, ""),
+      apiKey,
+      authHeader: options.upstream?.authHeader ?? api !== "anthropic-messages",
+      headers,
+      reasoning: true,
+      modelMetadata: {},
+    };
+  }
+
+  const agentDir =
+    options.hostAgentDir === undefined
+      ? (env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"))
+      : options.hostAgentDir;
+
+  const providerCfg =
+    agentDir && existsSync(join(agentDir, "models.json"))
+      ? asRecord(
+          asRecord(
+            JSON.parse(readFileSync(join(agentDir, "models.json"), "utf8")),
+          )?.providers,
+        )?.[providerId]
+      : undefined;
+  const providerRec = asRecord(providerCfg);
+
+  const storedAuthEntry =
+    agentDir && existsSync(join(agentDir, "auth.json"))
+      ? asRecord(
+          asRecord(JSON.parse(readFileSync(join(agentDir, "auth.json"), "utf8")))?.[
+            providerId
+          ],
+        )
+      : undefined;
+
+  const builtin = BUILTIN_HTTP_PROVIDERS[providerId];
+  const modelList = Array.isArray(providerRec?.models)
+    ? (providerRec.models as unknown[])
+    : [];
+  const modelEntry = modelList.map(asRecord).find((m) => m?.id === modelId);
+  const overrideEntry = asRecord(asRecord(providerRec?.modelOverrides)?.[modelId]);
+
+  const rawBaseUrl =
+    (typeof modelEntry?.baseUrl === "string" ? modelEntry.baseUrl : undefined) ??
+    (typeof providerRec?.baseUrl === "string" ? providerRec.baseUrl : undefined) ??
+    builtin?.baseUrl;
+  if (!rawBaseUrl) {
+    throw new Error(
+      `Provider "${providerId}" is not configured for HTTP brokering (selected "${providerId}/${modelId}")`,
+    );
+  }
+  const parsedUrl = new URL(rawBaseUrl);
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new Error(`Unsupported upstream protocol for "${providerId}": ${parsedUrl.protocol}`);
+  }
+
+  const api =
+    (typeof modelEntry?.api === "string" ? modelEntry.api : undefined) ??
+    (typeof providerRec?.api === "string" ? providerRec.api : undefined) ??
+    builtin?.api ??
+    "openai-completions";
+
+  const storedEnv = (asRecord(storedAuthEntry?.env) ?? {}) as Record<string, string>;
+  const mergedEnv: Record<string, string | undefined> = { ...env, ...storedEnv };
+
+  const headers: Record<string, string> = {};
+  for (const source of [providerRec?.headers, overrideEntry?.headers, modelEntry?.headers]) {
+    const rec = asRecord(source);
+    if (!rec) continue;
+    for (const [hdrKey, hdrVal] of Object.entries(rec)) {
+      if (typeof hdrVal === "string") {
+        headers[hdrKey] = resolveConfigTemplate(hdrVal, mergedEnv, `${providerId}.headers.${hdrKey}`);
+      }
+    }
+  }
+
+  let apiKey: string | undefined;
+  let authHeader =
+    typeof providerRec?.authHeader === "boolean"
+      ? providerRec.authHeader
+      : (builtin?.authHeader ?? api !== "anthropic-messages");
+
+  if (storedAuthEntry !== undefined) {
+    if (storedAuthEntry.type !== "api_key" || typeof storedAuthEntry.key !== "string") {
+      throw new Error(
+        `Provider "${providerId}" uses non-API-key credentials in auth.json; supply dedicated test credentials via TDD_PILOT_UPSTREAM_BASE_URL and TDD_PILOT_UPSTREAM_API_KEY`,
+      );
+    }
+    apiKey = resolveConfigTemplate(storedAuthEntry.key, mergedEnv, `${providerId}.auth.key`);
+  } else if (typeof providerRec?.apiKey === "string") {
+    apiKey = resolveConfigTemplate(providerRec.apiKey, mergedEnv, `${providerId}.models.apiKey`);
+  } else if (providerId === "anthropic" && mergedEnv.ANTHROPIC_AUTH_TOKEN) {
+    apiKey = mergedEnv.ANTHROPIC_AUTH_TOKEN;
+    authHeader = true;
+  } else if (builtin) {
+    apiKey = builtin.envVars.map((name) => mergedEnv[name]).find(Boolean);
+  }
+
+  if (!apiKey && !hasAuthHeader(headers)) {
+    throw new Error(`No API key available for selected model "${providerId}/${modelId}"`);
+  }
+
+  const modelMetadata: Record<string, unknown> = {};
+  for (const key of [
+    "thinkingLevelMap",
+    "compat",
+    "contextWindow",
+    "maxTokens",
+    "input",
+    "samplingParams",
+    "samplingParamsByThinkingLevel",
+  ]) {
+    const val = modelEntry?.[key] ?? overrideEntry?.[key];
+    if (val !== undefined) modelMetadata[key] = val;
+  }
+  if (modelMetadata.compat === undefined && providerRec?.compat !== undefined) {
+    modelMetadata.compat = providerRec.compat;
+  }
+
+  const reasoning =
+    typeof modelEntry?.reasoning === "boolean"
+      ? modelEntry.reasoning
+      : typeof overrideEntry?.reasoning === "boolean"
+        ? overrideEntry.reasoning
+        : true;
+
+  return {
+    providerId,
+    modelId,
+    api,
+    upstreamOrigin: parsedUrl.origin,
+    upstreamBasePath: parsedUrl.pathname.replace(/\/+$/, ""),
+    apiKey,
+    authHeader,
+    headers,
+    reasoning,
+    modelMetadata,
+  };
+}
+
+function tokensEqualConstantTime(provided: string, expected: string): boolean {
+  const digestA = createHash("sha256").update(provided, "utf8").digest();
+  const digestB = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(digestA, digestB);
+}
+
+function extractClientToken(req: IncomingMessage): string | null {
+  const auth = req.headers.authorization;
+  if (typeof auth === "string") {
+    const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    if (match?.[1]) return match[1].trim();
+  }
+  const xApiKey = req.headers["x-api-key"];
+  if (typeof xApiKey === "string" && xApiKey.trim()) {
+    return xApiKey.trim();
+  }
+  return null;
+}
+
+function readHttpBodyBounded(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (chunk: Buffer) => {
+      const buf = Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        rejectBody(new Error("Broker request body exceeded limit"));
+        req.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on("end", () => resolveBody(Buffer.concat(chunks)));
+    req.on("error", rejectBody);
+  });
+}
+
+function sendJsonError(res: ServerResponse, status: number, message: string): void {
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify({ error: { message } }));
+}
+
+export async function startLoopbackModelBroker(
+  upstream: ResolvedUpstreamConfig,
+): Promise<LoopbackModelBroker> {
+  const brokerToken = randomBytes(24).toString("hex");
+  const sockets = new Set<Socket>();
+
+  const server = createServer(async (req, res) => {
+    try {
+      const providedToken = extractClientToken(req);
+      if (!providedToken || !tokensEqualConstantTime(providedToken, brokerToken)) {
+        sendJsonError(res, 401, "Invalid or missing broker token");
+        return;
+      }
+
+      if (req.method !== "POST") {
+        sendJsonError(res, 403, "Broker allows POST requests only");
+        return;
+      }
+
+      const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (reqUrl.pathname.includes("..")) {
+        sendJsonError(res, 403, "Invalid request path");
+        return;
+      }
+      const basePath = upstream.upstreamBasePath;
+      if (basePath !== "" && !reqUrl.pathname.startsWith(`${basePath}/`)) {
+        sendJsonError(res, 403, "Request path outside configured provider base path");
+        return;
+      }
+      const suffix =
+        basePath === "" ? reqUrl.pathname : reqUrl.pathname.slice(basePath.length);
+      if (!ALLOWED_BROKER_SUFFIXES.has(suffix)) {
+        sendJsonError(res, 403, `Broker disallows endpoint "${suffix}"`);
+        return;
+      }
+
+      const rawBody = await readHttpBodyBounded(req, 16 * 1024 * 1024);
+      let parsedBody: unknown;
+      try {
+        parsedBody = JSON.parse(rawBody.toString("utf8"));
+      } catch {
+        sendJsonError(res, 400, "Invalid JSON request body");
+        return;
+      }
+      const requestedModel =
+        parsedBody && typeof parsedBody === "object"
+          ? (parsedBody as { model?: unknown }).model
+          : undefined;
+      if (requestedModel !== upstream.modelId) {
+        sendJsonError(
+          res,
+          403,
+          `Broker restricts requests to model "${upstream.modelId}"`,
+        );
+        return;
+      }
+
+      const outboundHeaders: Record<string, string> = {};
+      for (const passHeader of [
+        "content-type",
+        "accept",
+        "anthropic-version",
+        "anthropic-beta",
+        "openai-beta",
+      ]) {
+        const val = req.headers[passHeader];
+        if (typeof val === "string" && val.length > 0) {
+          outboundHeaders[passHeader] = val;
+        }
+      }
+      if (upstream.apiKey && !hasAuthHeader(upstream.headers)) {
+        if (upstream.authHeader) {
+          outboundHeaders.authorization = `Bearer ${upstream.apiKey}`;
+        } else {
+          outboundHeaders["x-api-key"] = upstream.apiKey;
+        }
+      }
+      for (const [k, v] of Object.entries(upstream.headers)) {
+        outboundHeaders[k] = v;
+      }
+
+      const abortController = new AbortController();
+      res.on("close", () => {
+        if (!res.writableEnded) abortController.abort();
+      });
+
+      const upstreamRes = await fetch(
+        `${upstream.upstreamOrigin}${reqUrl.pathname}${reqUrl.search}`,
+        {
+          method: "POST",
+          headers: outboundHeaders,
+          body: new Uint8Array(rawBody),
+          signal: abortController.signal,
+        },
+      );
+
+      const responseHeaders: Record<string, string> = {};
+      for (const hdr of ["content-type", "cache-control", "x-request-id", "retry-after"]) {
+        const val = upstreamRes.headers.get(hdr);
+        if (val !== null) responseHeaders[hdr] = val;
+      }
+      res.writeHead(upstreamRes.status, responseHeaders);
+      res.flushHeaders();
+
+      if (upstreamRes.body) {
+        for await (const chunk of upstreamRes.body) {
+          res.write(Buffer.from(chunk));
+        }
+      }
+      res.end();
+    } catch {
+      if (!res.headersSent) {
+        sendJsonError(res, 502, "Broker upstream request failed");
+      } else {
+        res.end();
+      }
+    }
+  });
+
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(0, "127.0.0.1", () => {
+      server.removeListener("error", rejectListen);
+      resolveListen();
+    });
+  });
+
+  const port = (server.address() as AddressInfo).port;
+  const childBaseUrl = `http://127.0.0.1:${port}${upstream.upstreamBasePath}`;
+
+  return {
+    childBaseUrl,
+    brokerToken,
+    async close(): Promise<void> {
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    },
+  };
+}
+
+function spawnChildAsync(
+  bin: string,
+  args: readonly string[],
+  options: {
+    readonly cwd: string;
+    readonly env: NodeJS.ProcessEnv;
+    readonly timeoutMs: number;
+  },
+): Promise<{ readonly status: number | null; readonly stdout: string; readonly stderr: string }> {
+  return new Promise((resolveProc, rejectProc) => {
+    const child = spawn(bin, args, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => outChunks.push(Buffer.from(chunk)));
+    child.stderr.on("data", (chunk: Buffer) => errChunks.push(Buffer.from(chunk)));
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => child.kill("SIGKILL"), 5_000);
+      killTimer.unref();
+    }, options.timeoutMs);
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      rejectProc(err);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolveProc({
+        status: code,
+        stdout: Buffer.concat(outChunks).toString("utf8"),
+        stderr: Buffer.concat(errChunks).toString("utf8"),
+      });
+    });
+  });
+}
+
+export async function runIsolatedCase(options: {
   readonly caseName: CaseName;
   readonly model: string;
   readonly thinking: string;
   readonly keepTemp: boolean;
-}): CaseReport {
+  readonly hostAgentDir?: string | null;
+  readonly hostEnv?: NodeJS.ProcessEnv;
+  readonly upstream?: ExplicitUpstreamConfig;
+  readonly tempParentDir?: string;
+}): Promise<CaseReport> {
   const realPi = resolveBinary("pi");
   const realNode = resolveBinary("node");
   const bunLookup = spawnSync("/usr/bin/which", ["bun"], { encoding: "utf8" });
@@ -994,8 +1520,16 @@ export function runIsolatedCase(options: {
       ? realpathSync(bunLookup.stdout.trim())
       : null;
 
+  const resolvedUpstream = resolveSelectedUpstreamConfig({
+    model: options.model,
+    hostAgentDir: options.hostAgentDir,
+    env: options.hostEnv,
+    upstream: options.upstream,
+  });
+
+  const parentTmp = options.tempParentDir ?? tmpdir();
   const tempRoot = realpathSync(
-    mkdtempSync(join(tmpdir(), `tdd-pilot-${options.caseName}-`)),
+    mkdtempSync(join(parentTmp, `tdd-pilot-${options.caseName}-`)),
   );
   const homeDir = join(tempRoot, "home");
   const agentDir = join(tempRoot, "agent");
@@ -1006,19 +1540,38 @@ export function runIsolatedCase(options: {
   mkdirSync(harnessDir, { recursive: true });
   mkdirSync(workDir, { recursive: true });
 
+  const broker = await startLoopbackModelBroker(resolvedUpstream);
   try {
     writeFileSync(
       join(agentDir, "settings.json"),
       '{"enableAnalytics":false,"enableInstallTelemetry":false}\n',
       "utf8",
     );
-    const hostAgentDir = join(homedir(), ".pi", "agent");
-    for (const credentialFile of ["auth.json", "models.json"]) {
-      const src = join(hostAgentDir, credentialFile);
-      if (existsSync(src)) {
-        copyFileSync(src, join(agentDir, credentialFile));
-      }
-    }
+    writeFileSync(
+      join(agentDir, "models.json"),
+      JSON.stringify(
+        {
+          providers: {
+            [resolvedUpstream.providerId]: {
+              baseUrl: broker.childBaseUrl,
+              api: resolvedUpstream.api,
+              apiKey: `$${BROKER_TOKEN_ENV}`,
+              authHeader: true,
+              models: [
+                {
+                  id: resolvedUpstream.modelId,
+                  reasoning: resolvedUpstream.reasoning,
+                  ...resolvedUpstream.modelMetadata,
+                },
+              ],
+            },
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
 
     const prompt =
       options.caseName === "bug"
@@ -1065,24 +1618,24 @@ export function runIsolatedCase(options: {
       prompt,
     ];
 
-    const basePath = process.env.PATH ?? "/usr/bin:/bin";
+    const hostEnv = options.hostEnv ?? process.env;
+    const basePath = hostEnv.PATH ?? "/usr/bin:/bin";
     const env: NodeJS.ProcessEnv = {
       HOME: homeDir,
       PI_CODING_AGENT_DIR: agentDir,
       PI_OFFLINE: "1",
+      [BROKER_TOKEN_ENV]: broker.brokerToken,
       PATH: `${shimBinDir}:${basePath}`,
-      TERM: process.env.TERM ?? "dumb",
-      LANG: process.env.LANG ?? "en_US.UTF-8",
+      TERM: hostEnv.TERM ?? "dumb",
+      LANG: hostEnv.LANG ?? "en_US.UTF-8",
       TMPDIR: tempRoot,
     };
 
     const startedMs = Date.now();
-    const proc = spawnSync(realPi, command.slice(1), {
+    const proc = await spawnChildAsync(realPi, command.slice(1), {
       cwd: workDir,
       env,
-      encoding: "utf8",
-      timeout: 240_000,
-      maxBuffer: 32 * 1024 * 1024,
+      timeoutMs: 240_000,
     });
     const durationMs = Date.now() - startedMs;
 
@@ -1095,7 +1648,7 @@ export function runIsolatedCase(options: {
       : [];
 
     const { toolActions, assistantReply, stopReason } = parsePiJsonOutput(
-      proc.stdout ?? "",
+      proc.stdout,
       workDir,
     );
 
@@ -1140,6 +1693,7 @@ export function runIsolatedCase(options: {
     const oracle = runIndependentOracle(options.caseName, workDir, realNode);
     const ok =
       proc.status === 0 &&
+      stopReason !== "error" &&
       orderVerdict.ok &&
       importCheck.ok &&
       oracle.ok;
@@ -1158,8 +1712,10 @@ export function runIsolatedCase(options: {
       oracleOk: oracle.ok,
       oracleDetail: oracle.detail,
       stopReason,
+      ...(options.keepTemp ? { tempDir: tempRoot } : {}),
     };
   } finally {
+    await broker.close();
     if (!options.keepTemp) {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -1171,11 +1727,14 @@ function parseCliArgs(argv: readonly string[]): {
   readonly model: string;
   readonly thinking: string;
   readonly keepTemp: boolean;
+  readonly upstream?: ExplicitUpstreamConfig;
 } {
   let selectedCase = "all";
   let model = detectDefaultModel();
   let thinking = "medium";
   let keepTemp = false;
+  let upstreamBaseUrl: string | undefined;
+  let upstreamApi: string | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -1185,6 +1744,10 @@ function parseCliArgs(argv: readonly string[]): {
       model = argv[++i] ?? model;
     } else if (arg === "--thinking" && argv[i + 1]) {
       thinking = argv[++i] ?? thinking;
+    } else if (arg === "--upstream-base-url" && argv[i + 1]) {
+      upstreamBaseUrl = argv[++i];
+    } else if (arg === "--upstream-api" && argv[i + 1]) {
+      upstreamApi = argv[++i];
     } else if (arg === "--keep-temp") {
       keepTemp = true;
     }
@@ -1205,20 +1768,28 @@ function parseCliArgs(argv: readonly string[]): {
       `Unknown --case "${selectedCase}". Expected all|bug|bug-fallback|feature|seam-handoff`,
     );
   }
-  return { cases, model, thinking, keepTemp };
+  const upstream: ExplicitUpstreamConfig | undefined = upstreamBaseUrl
+    ? {
+        baseUrl: upstreamBaseUrl,
+        apiKey: process.env.TDD_PILOT_UPSTREAM_API_KEY ?? "",
+        api: upstreamApi,
+      }
+    : undefined;
+  return { cases, model, thinking, keepTemp, upstream };
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const cli = parseCliArgs(process.argv.slice(2));
   const beforeHost = captureHostSnapshot();
   const reports: CaseReport[] = [];
 
   for (const caseName of cli.cases) {
-    const report = runIsolatedCase({
+    const report = await runIsolatedCase({
       caseName,
       model: cli.model,
       thinking: cli.thinking,
       keepTemp: cli.keepTemp,
+      upstream: cli.upstream,
     });
     reports.push(report);
     const traceSummary = report.runs
@@ -1250,5 +1821,8 @@ function main(): void {
 }
 
 if (realpathSync(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
-  main();
+  main().catch((err: unknown) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  });
 }
