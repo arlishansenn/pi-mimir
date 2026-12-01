@@ -22,6 +22,7 @@ export interface MessageLike {
   role?: string;
   content?: unknown;
   isError?: boolean;
+  timestamp?: number;
 }
 
 export interface SessionEntryLike {
@@ -206,4 +207,39 @@ export function createHubAgentMessage(hub: PotetoHub, timestamp = Date.now()) {
     display: false,
     timestamp,
   };
+}
+
+export function findStableHubInsertIndex(messages: readonly MessageLike[]): number {
+  let lastCompactionIdx = -1;
+  for (let i = 0; i < messages.length; i++) {
+    if (messages[i]?.role === "compactionSummary") lastCompactionIdx = i;
+  }
+
+  let insertIdx = lastCompactionIdx >= 0 ? lastCompactionIdx + 1 : 0;
+  if (lastCompactionIdx < 0) {
+    while (insertIdx < messages.length && messages[insertIdx]?.role === "system") {
+      insertIdx++;
+    }
+  }
+  while (insertIdx < messages.length && messages[insertIdx]?.role === "toolResult") {
+    insertIdx++;
+  }
+  return insertIdx;
+}
+
+export function insertHubInStablePrefix<T extends MessageLike>(
+  messages: readonly T[],
+  hub: PotetoHub,
+): Array<T | ReturnType<typeof createHubAgentMessage>> {
+  const insertIdx = findStableHubInsertIndex(messages);
+  const prevTs = insertIdx > 0 ? messages[insertIdx - 1]?.timestamp : undefined;
+  const nextTs = messages[insertIdx]?.timestamp;
+  const anchorTimestamp =
+    typeof prevTs === "number" && Number.isFinite(prevTs)
+      ? prevTs
+      : typeof nextTs === "number" && Number.isFinite(nextTs)
+        ? nextTs
+        : 0;
+  const hubMessage = createHubAgentMessage(hub, anchorTimestamp);
+  return [...messages.slice(0, insertIdx), hubMessage, ...messages.slice(insertIdx)];
 }

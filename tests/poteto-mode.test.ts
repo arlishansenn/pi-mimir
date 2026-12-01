@@ -452,30 +452,160 @@ describe("pstack poteto-mode lifecycle", () => {
     assert.equal(step5?.message, undefined, "must not repeat reloaded hub on subsequent turn");
   });
 
-  it("mid-run compaction fallback in context hook supplies full hub when missing and skips when present", async () => {
+  it("mid-run compaction fallback in context hook inserts hub in a stable prefix without mutating history", async () => {
     const h = createHarness();
     await h.emit("session_start", { reason: "startup" });
     await h.runCommand("poteto-mode", "on");
+    const entriesBefore = h.session.getBranch().length;
 
-    const compactedWithoutHub = [
-      { role: "compactionSummary", summary: "earlier work summarized" },
-      { role: "user", content: [{ type: "text", text: "continue" }] },
+    const req1Input = [
+      { role: "compactionSummary", summary: "earlier work summarized", timestamp: 1000 },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "call_1", name: "echo_step", arguments: { step: "1" } }],
+        timestamp: 1001,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "call_1",
+        toolName: "echo_step",
+        content: [{ type: "text", text: "step 1 ok" }],
+        isError: false,
+        timestamp: 1002,
+      },
     ];
-    const injected = await h.emit("context", {
+    const req1Snapshot = structuredClone(req1Input);
+    const req1Out = await h.emit("context", {
       type: "context",
-      messages: compactedWithoutHub,
-    }) as { messages?: Array<{ role: string; content?: unknown }> } | undefined;
+      messages: req1Input,
+    }) as { messages?: Array<{ role: string; content?: unknown; timestamp?: number }> } | undefined;
 
-    assert.ok(injected?.messages, "context fallback must inject hub after mid-run compaction");
-    assert.equal(injected.messages.length, compactedWithoutHub.length + 1);
-    assert.ok(extractMessageText(injected.messages.at(-1)?.content).includes(EXPECTED_HUB_BODY));
+    assert.ok(req1Out?.messages, "context fallback must inject hub after mid-run compaction");
+    assert.deepEqual(req1Input, req1Snapshot, "context hook must not mutate caller input array");
+    assert.equal(h.session.getBranch().length, entriesBefore, "context fallback must stay request-local and not persist session entries");
+    assert.equal(req1Out.messages.length, req1Input.length + 1);
+    assert.equal(req1Out.messages[0]?.role, "compactionSummary");
+    assert.equal(req1Out.messages[1]?.role, "custom", "hub must be inserted immediately after compactionSummary, not at tail");
+    assert.ok(extractMessageText(req1Out.messages[1]?.content).includes(EXPECTED_HUB_BODY));
+    assert.equal(req1Out.messages[2]?.role, "assistant", "tool call must stay directly paired with its toolResult");
+    assert.equal(req1Out.messages[3]?.role, "toolResult");
+
+    // Second consecutive request in the same run (after another tool call/result):
+    // prefix must remain identical across both requests.
+    const req2Input = [
+      ...req1Input,
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "call_2", name: "echo_step", arguments: { step: "2" } }],
+        timestamp: 1003,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "call_2",
+        toolName: "echo_step",
+        content: [{ type: "text", text: "step 2 ok" }],
+        isError: false,
+        timestamp: 1004,
+      },
+    ];
+    const req2Out = await h.emit("context", {
+      type: "context",
+      messages: req2Input,
+    }) as { messages?: Array<{ role: string; content?: unknown; timestamp?: number }> } | undefined;
+
+    assert.ok(req2Out?.messages, "second post-compaction request must also carry request-local hub");
+    assert.deepEqual(
+      req2Out.messages.slice(0, req1Out.messages.length),
+      req1Out.messages,
+      "prefix across consecutive post-compaction requests must be identical",
+    );
+    assert.equal(h.session.getBranch().length, entriesBefore, "second context fallback must remain request-local");
 
     // Re-running context with the injected messages must not duplicate it
     const secondPass = await h.emit("context", {
       type: "context",
-      messages: injected.messages,
+      messages: req1Out.messages,
     });
     assert.equal(secondPass, undefined, "context fallback must not duplicate hub when already present");
+  });
+
+  it("context hook places hub after latest compactionSummary or at start without overwriting user messages or splitting tool pairs", async () => {
+    const h = createHarness();
+    await h.emit("session_start", { reason: "startup" });
+    await h.runCommand("poteto-mode", "on");
+
+    // Case 1: compactionSummary followed by a real user message — real user message stays intact
+    const withRealUser = [
+      { role: "compactionSummary", summary: "summary", timestamp: 2000 },
+      { role: "user", content: [{ type: "text", text: "keep my exact prompt" }], timestamp: 2001 },
+      { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "t", arguments: {} }], timestamp: 2002 },
+      { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 2003 },
+    ];
+    const resRealUser = await h.emit("context", { type: "context", messages: withRealUser }) as {
+      messages?: Array<{ role: string; content?: unknown }>;
+    };
+    assert.equal(resRealUser?.messages?.[0]?.role, "compactionSummary");
+    assert.ok(extractMessageText(resRealUser?.messages?.[1]?.content).includes(EXPECTED_HUB_BODY));
+    assert.deepEqual(resRealUser?.messages?.[2], withRealUser[1], "real user message must not be overwritten");
+    assert.equal(resRealUser?.messages?.[3]?.role, "assistant");
+    assert.equal(resRealUser?.messages?.[4]?.role, "toolResult");
+
+    // Case 2: multiple compactionSummary messages — insert after the latest one
+    const multiCompaction = [
+      { role: "compactionSummary", summary: "older", timestamp: 100 },
+      { role: "user", content: "middle", timestamp: 101 },
+      { role: "compactionSummary", summary: "latest", timestamp: 200 },
+      { role: "user", content: "recent", timestamp: 201 },
+    ];
+    const resMulti = await h.emit("context", { type: "context", messages: multiCompaction }) as {
+      messages?: Array<{ role: string; content?: unknown }>;
+    };
+    assert.equal(resMulti?.messages?.[2]?.role, "compactionSummary");
+    assert.ok(extractMessageText(resMulti?.messages?.[3]?.content).includes(EXPECTED_HUB_BODY));
+    assert.deepEqual(resMulti?.messages?.[4], multiCompaction[3]);
+
+    // Case 3: no compactionSummary — insert at start before real user message (and stable across follow-up)
+    const noSummary1 = [
+      { role: "user", content: [{ type: "text", text: "first prompt" }], timestamp: 300 },
+      { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "t", arguments: {} }], timestamp: 301 },
+      { role: "toolResult", toolCallId: "c2", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 302 },
+    ];
+    const noSummary2 = [
+      ...noSummary1,
+      { role: "assistant", content: [{ type: "toolCall", id: "c3", name: "t", arguments: {} }], timestamp: 303 },
+      { role: "toolResult", toolCallId: "c3", content: [{ type: "text", text: "ok2" }], isError: false, timestamp: 304 },
+    ];
+    const resNoSum1 = await h.emit("context", { type: "context", messages: noSummary1 }) as {
+      messages?: Array<{ role: string; content?: unknown }>;
+    };
+    const resNoSum2 = await h.emit("context", { type: "context", messages: noSummary2 }) as {
+      messages?: Array<{ role: string; content?: unknown }>;
+    };
+    assert.ok(extractMessageText(resNoSum1?.messages?.[0]?.content).includes(EXPECTED_HUB_BODY));
+    assert.deepEqual(resNoSum1?.messages?.[1], noSummary1[0], "real user message must stay intact after leading hub");
+    assert.deepEqual(resNoSum2?.messages?.slice(0, resNoSum1?.messages?.length), resNoSum1?.messages);
+
+    // Case 4: defensive — leading system message (non-Pi host) or toolResult right at boundary
+    const withLeadingSystem = [
+      { role: "system", content: "sys", timestamp: 10 },
+      { role: "user", content: "hi", timestamp: 11 },
+    ];
+    const resSys = await h.emit("context", { type: "context", messages: withLeadingSystem }) as {
+      messages?: Array<{ role: string; content?: unknown }>;
+    };
+    assert.equal(resSys?.messages?.[0]?.role, "system");
+    assert.ok(extractMessageText(resSys?.messages?.[1]?.content).includes(EXPECTED_HUB_BODY));
+
+    const boundaryToolResult = [
+      { role: "compactionSummary", summary: "s", timestamp: 500 },
+      { role: "toolResult", toolCallId: "orphan", content: [{ type: "text", text: "out" }], isError: false, timestamp: 501 },
+      { role: "user", content: "next", timestamp: 502 },
+    ];
+    const resBoundary = await h.emit("context", { type: "context", messages: boundaryToolResult }) as {
+      messages?: Array<{ role: string; content?: unknown }>;
+    };
+    assert.equal(resBoundary?.messages?.[1]?.role, "toolResult", "must not insert hub directly before a toolResult");
+    assert.ok(extractMessageText(resBoundary?.messages?.[2]?.content).includes(EXPECTED_HUB_BODY));
   });
 
   it("/poteto-mode off stops all future restoration including after compaction", async () => {
@@ -990,6 +1120,437 @@ describe("pstack poteto-mode real Pi RPC session", { skip: !hasPiBinary() }, () 
         }
       }
     } finally {
+      server.close();
+      rmSync(rootTmp, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps serialized provider request prefix stable across consecutive requests after real mid-run compaction without mutating history", async () => {
+    interface SerializedProviderRequest {
+      model?: string;
+      tools?: unknown[];
+      messages?: Array<{
+        role: string;
+        content?: unknown;
+        tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+        tool_call_id?: string;
+      }>;
+    }
+
+    const mainRequests: SerializedProviderRequest[] = [];
+    const compactionRequests: SerializedProviderRequest[] = [];
+
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as SerializedProviderRequest & {
+          stream?: boolean;
+        };
+        const isCompactionSummary = !parsed.tools || parsed.tools.length === 0;
+
+        const sendText = (text: string, promptTokens: number, completionTokens: number) => {
+          const usage = {
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            total_tokens: promptTokens + completionTokens,
+          };
+          if (parsed.stream !== false) {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.write(`data: ${JSON.stringify({
+              id: "chatcmpl-midrun",
+              object: "chat.completion.chunk",
+              created: 1,
+              model: parsed.model ?? "mock-midrun-1",
+              choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
+            })}\n\n`);
+            res.write(`data: ${JSON.stringify({
+              id: "chatcmpl-midrun",
+              object: "chat.completion.chunk",
+              created: 1,
+              model: parsed.model ?? "mock-midrun-1",
+              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+              usage,
+            })}\n\n`);
+            res.write("data: [DONE]\n\n");
+            res.end();
+          } else {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({
+              id: "chatcmpl-midrun",
+              object: "chat.completion",
+              created: 1,
+              model: parsed.model ?? "mock-midrun-1",
+              choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }],
+              usage,
+            }));
+          }
+        };
+
+        const sendToolCall = (
+          callId: string,
+          step: string,
+          promptTokens: number,
+          completionTokens: number,
+        ) => {
+          const usage = {
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            total_tokens: promptTokens + completionTokens,
+          };
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(`data: ${JSON.stringify({
+            id: `chatcmpl-${callId}`,
+            object: "chat.completion.chunk",
+            created: 1,
+            model: parsed.model ?? "mock-midrun-1",
+            choices: [{
+              index: 0,
+              delta: {
+                role: "assistant",
+                tool_calls: [{
+                  index: 0,
+                  id: callId,
+                  type: "function",
+                  function: { name: "echo_step", arguments: JSON.stringify({ step }) },
+                }],
+              },
+              finish_reason: null,
+            }],
+          })}\n\n`);
+          res.write(`data: ${JSON.stringify({
+            id: `chatcmpl-${callId}`,
+            object: "chat.completion.chunk",
+            created: 1,
+            model: parsed.model ?? "mock-midrun-1",
+            choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+            usage,
+          })}\n\n`);
+          res.write("data: [DONE]\n\n");
+          res.end();
+        };
+
+        if (isCompactionSummary) {
+          compactionRequests.push(parsed);
+          sendText(
+            "## Goal\nRun harmless echo steps.\n\n## Progress\n### Done\n- [x] Started step flow.\n\n## Next Steps\n1. Continue remaining echo steps.",
+            120,
+            40,
+          );
+          return;
+        }
+
+        mainRequests.push(parsed);
+        const turnIndex = mainRequests.length;
+        if (turnIndex === 1) {
+          // Exceed contextWindow (12000) - reserveTokens (2000) = 10000 to trigger real mid-run auto-compaction
+          sendToolCall("call_step_1", "1", 11000, 50);
+          return;
+        }
+        if (turnIndex === 2) {
+          // First request after mid-run compaction: issue a second harmless tool call (low usage so no second compaction)
+          sendToolCall("call_step_2", "2", 600, 40);
+          return;
+        }
+        if (turnIndex === 3) {
+          // Second consecutive request after mid-run compaction in the same run: finish the run
+          sendText("All harmless tool steps completed.", 700, 30);
+          return;
+        }
+        sendText(`Turn ${turnIndex} done.`, 300, 20);
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+
+    const rootTmp = mkdtempSync(join(tmpdir(), "pstack-real-pi-midrun-"));
+    const agentDir = join(rootTmp, "agent");
+    const sessionDir = join(rootTmp, "sessions");
+    mkdirSync(agentDir, { recursive: true });
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(
+      join(agentDir, "settings.json"),
+      JSON.stringify({ compaction: { enabled: true, keepRecentTokens: 200, reserveTokens: 2000 } }),
+      "utf8",
+    );
+
+    const mockExtFile = join(rootTmp, "mock-midrun-ext.ts");
+    writeFileSync(
+      mockExtFile,
+      `export default function (pi) {
+  pi.registerProvider("mock-midrun", {
+    baseUrl: "http://127.0.0.1:${addr.port}/v1",
+    apiKey: "mock-key",
+    api: "openai-completions",
+    models: [{
+      id: "mock-midrun-1",
+      name: "Mock Midrun 1",
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 12000,
+      maxTokens: 4096,
+    }],
+  });
+  pi.registerTool({
+    name: "echo_step",
+    label: "Echo Step",
+    description: "Harmless in-memory step echo tool for testing.",
+    parameters: {
+      type: "object",
+      properties: { step: { type: "string" } },
+      required: ["step"],
+    },
+    async execute(_toolCallId, params) {
+      const step = String(params?.step ?? "");
+      const payload = step === "1"
+        ? "step 1 completed " + "padding ".repeat(200)
+        : "step " + step + " completed";
+      return {
+        content: [{ type: "text", text: payload }],
+        details: { step },
+      };
+    },
+  });
+  pi.on("session_start", () => {
+    pi.setActiveTools(["echo_step"]);
+  });
+}
+`,
+      "utf8",
+    );
+
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: agentDir, NO_PROXY: "127.0.0.1,localhost" };
+    for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
+      delete cleanEnv[key];
+    }
+
+    const args = [
+      "--mode", "rpc",
+      "--no-extensions",
+      "--no-skills",
+      "--no-prompt-templates",
+      "--no-themes",
+      "-e", join(REPO_ROOT, "extensions", "pstack"),
+      "-e", mockExtFile,
+      "--skill", join(REPO_ROOT, "skills", "poteto-mode"),
+      "--provider", "mock-midrun",
+      "--model", "mock-midrun-1",
+      "--session-dir", sessionDir,
+    ];
+
+    const proc = spawn("pi", args, { env: cleanEnv, stdio: ["pipe", "pipe", "pipe"] });
+    let buf = "";
+    let seq = 0;
+    const waiters: Array<(rec: Record<string, unknown>) => boolean> = [];
+    const allEvents: Array<Record<string, unknown>> = [];
+    proc.stdout.on("data", (d: Buffer) => {
+      buf += d.toString("utf8");
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, nl).replace(/\r$/, "");
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const rec = JSON.parse(line) as Record<string, unknown>;
+        allEvents.push(rec);
+        for (let i = waiters.length - 1; i >= 0; i--) {
+          if (waiters[i]!(rec)) waiters.splice(i, 1);
+        }
+      }
+    });
+    const waitFor = (pred: (rec: Record<string, unknown>) => boolean, timeoutMs = 15000) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("RPC waitFor timed out")), timeoutMs);
+        waiters.push((rec) => {
+          if (!pred(rec)) return false;
+          clearTimeout(timer);
+          resolve(rec);
+          return true;
+        });
+      });
+    const send = (cmd: Record<string, unknown>) => {
+      const id = `m-${++seq}`;
+      const p = waitFor((r) => r.type === "response" && r.id === id);
+      proc.stdin.write(`${JSON.stringify({ ...cmd, id })}\n`);
+      return p;
+    };
+    const promptAndWait = async (message: string) => {
+      const settled = waitFor((r) => r.type === "agent_settled");
+      const res = await send({ type: "prompt", message });
+      assert.equal(res.success, true, `prompt failed: ${JSON.stringify(res)}`);
+      const disp = (res.data as { disposition?: string } | undefined)?.disposition;
+      if (disp === "handled") {
+        await Promise.race([settled, new Promise<void>((r) => setTimeout(r, 250))]);
+        return;
+      }
+      await settled;
+    };
+    const readEntries = async () => {
+      const st = await send({ type: "get_state" });
+      const sf = (st.data as { sessionFile?: string }).sessionFile;
+      assert.ok(sf);
+      return readFileSync(sf, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+    };
+    const hubCopyIndices = (req: SerializedProviderRequest): number[] => {
+      const indices: number[] = [];
+      for (let i = 0; i < (req.messages?.length ?? 0); i++) {
+        const m = req.messages![i]!;
+        if (m.role === "system" || m.role === "developer") continue;
+        const text = extractMessageText(m.content).replace(/\r\n/g, "\n");
+        let pos = 0;
+        while ((pos = text.indexOf(EXPECTED_HUB_BODY, pos)) !== -1) {
+          indices.push(i);
+          pos += EXPECTED_HUB_BODY.length;
+        }
+      }
+      return indices;
+    };
+
+    try {
+      await promptAndWait("/poteto-mode on");
+      assert.equal(mainRequests.length, 0);
+
+      // Single user prompt driving two harmless tool calls with real mid-run auto-compaction between call 1 and call 2
+      await promptAndWait("run harmless multi-step tool flow");
+
+      assert.ok(compactionRequests.length >= 1, "real mid-run auto-compaction must fire via loopback summarization");
+      const compactionStart = allEvents.find((e) => e.type === "compaction_start");
+      const compactionEnd = allEvents.find((e) => e.type === "compaction_end");
+      assert.equal(compactionStart?.reason, "threshold", "mid-run compaction must trigger on threshold");
+      assert.equal(compactionEnd?.aborted, false, "mid-run compaction must complete without abort");
+      assert.equal(compactionEnd?.errorMessage, undefined, `mid-run compaction failed: ${JSON.stringify(compactionEnd)}`);
+      assert.ok(compactionEnd?.result, `mid-run compaction must return result: ${JSON.stringify(compactionEnd)}`);
+      assert.equal(mainRequests.length, 3, "run must execute 1 pre-compaction + 2 consecutive post-compaction requests");
+
+      const entriesAfterRun1 = await readEntries();
+      const firstHubEntryIdx = entriesAfterRun1.findIndex(
+        (e) => e.type === "custom_message" && e.customType === "pstack-poteto-hub",
+      );
+      const compactionEntry = entriesAfterRun1.find((e) => e.type === "compaction");
+      assert.ok(compactionEntry, "mid-run compaction must persist a compaction entry");
+      const toolResultsAfterRun1 = entriesAfterRun1.filter(
+        (e) => e.type === "message" && (e.message as { role?: string } | undefined)?.role === "toolResult",
+      );
+      assert.equal(toolResultsAfterRun1.length, 2, "run must execute both harmless tool calls");
+      for (const tr of toolResultsAfterRun1) {
+        assert.equal((tr.message as { isError?: boolean } | undefined)?.isError, false, "harmless echo_step tool calls must succeed");
+      }
+
+      const firstKeptIdx = entriesAfterRun1.findIndex((e) => e.id === compactionEntry.firstKeptEntryId);
+      assert.ok(
+        firstHubEntryIdx !== -1 && firstKeptIdx > firstHubEntryIdx,
+        `mid-run compaction must drop earlier persisted hub (firstHubIdx=${firstHubEntryIdx}, firstKeptIdx=${firstKeptIdx}, entries=${JSON.stringify(entriesAfterRun1.map((e) => ({ id: e.id, type: e.type, customType: e.customType, role: (e.message as { role?: string } | undefined)?.role, isError: (e.message as { isError?: boolean } | undefined)?.isError, len: extractMessageText((e.message as { content?: unknown } | undefined)?.content).length, preview: extractMessageText((e.message as { content?: unknown } | undefined)?.content).slice(0, 60) })))})`,
+      );
+
+      // Request-local insertion during mid-run must NOT append extra persisted hub entries or alter user history
+      const persistedHubsAfterRun1 = entriesAfterRun1.filter(
+        (e) => e.type === "custom_message" && e.customType === "pstack-poteto-hub",
+      );
+      assert.equal(
+        persistedHubsAfterRun1.length,
+        1,
+        "mid-run context fallback is request-local and must not persist additional hub entries mid-run",
+      );
+      const userEntriesAfterRun1 = entriesAfterRun1.filter(
+        (e) => e.type === "message" && (e.message as { role?: string } | undefined)?.role === "user",
+      );
+      assert.equal(userEntriesAfterRun1.length, 1, "user-visible history must keep exactly the original user message");
+      assert.ok(
+        extractMessageText((userEntriesAfterRun1[0]?.message as { content?: unknown } | undefined)?.content).includes(
+          "run harmless multi-step tool flow",
+        ),
+        "real user message must remain intact and un-overwritten",
+      );
+
+      // Inspect the two consecutive serialized provider requests AFTER mid-run compaction (requests 2 and 3)
+      const reqAfter1 = mainRequests[1]!;
+      const reqAfter2 = mainRequests[2]!;
+      const req1HubIndices = hubCopyIndices(reqAfter1);
+      const req2HubIndices = hubCopyIndices(reqAfter2);
+      assert.equal(req1HubIndices.length, 1, "first post-compaction request must include exactly one full hub copy");
+      assert.equal(req2HubIndices.length, 1, "second post-compaction request must include exactly one full hub copy");
+
+      const compactionSummaryIdx1 = (reqAfter1.messages ?? []).findIndex(
+        (m) => m.role === "user" && extractMessageText(m.content).includes("<summary>"),
+      );
+      assert.ok(compactionSummaryIdx1 >= 0, "post-compaction request must contain compaction summary message");
+      assert.equal(
+        req1HubIndices[0],
+        compactionSummaryIdx1 + 1,
+        "hub must be inserted immediately after compactionSummary in a stable prefix, not at tail",
+      );
+      assert.equal(
+        req2HubIndices[0],
+        req1HubIndices[0],
+        "hub index must stay identical across consecutive post-compaction requests",
+      );
+
+      // Tool call / tool result pairs must stay directly adjacent and after the prefix hub
+      const assistant1Idx = (reqAfter1.messages ?? []).findIndex(
+        (m) => m.role === "assistant" && m.tool_calls?.some((tc) => tc.id === "call_step_1"),
+      );
+      const tool1Idx = (reqAfter1.messages ?? []).findIndex(
+        (m) => m.role === "tool" && m.tool_call_id === "call_step_1",
+      );
+      assert.ok(assistant1Idx > req1HubIndices[0]!, "kept tool call must follow the stable prefix hub");
+      assert.equal(tool1Idx, assistant1Idx + 1, "tool call and tool result must never be split");
+
+      const assistant2Idx = (reqAfter2.messages ?? []).findIndex(
+        (m) => m.role === "assistant" && m.tool_calls?.some((tc) => tc.id === "call_step_2"),
+      );
+      const tool2Idx = (reqAfter2.messages ?? []).findIndex(
+        (m) => m.role === "tool" && m.tool_call_id === "call_step_2",
+      );
+      assert.equal(tool2Idx, assistant2Idx + 1, "second tool call and tool result must stay adjacent");
+
+      // Serialized provider request prefix stability across the two consecutive post-compaction requests
+      assert.equal(reqAfter2.model, reqAfter1.model);
+      assert.deepEqual(reqAfter2.tools, reqAfter1.tools);
+      assert.ok(
+        (reqAfter2.messages?.length ?? 0) > (reqAfter1.messages?.length ?? 0),
+        "second post-compaction request must extend the first with the second tool call/result",
+      );
+      assert.deepEqual(
+        reqAfter2.messages!.slice(0, reqAfter1.messages!.length),
+        reqAfter1.messages,
+        "serialized provider request prefix must remain byte-for-byte identical across consecutive post-compaction requests",
+      );
+      assert.equal(
+        JSON.stringify(reqAfter2.messages!.slice(0, reqAfter1.messages!.length)),
+        JSON.stringify(reqAfter1.messages),
+      );
+
+      // Next user turn after the run completes: before_agent_start persists the hub once into JSONL
+      await promptAndWait("follow-up turn after mid-run compaction");
+      assert.equal(hubCopyIndices(mainRequests[3]!).length, 1);
+      const entriesAfterRun2 = await readEntries();
+      const persistedHubsAfterRun2 = entriesAfterRun2.filter(
+        (e) => e.type === "custom_message" && e.customType === "pstack-poteto-hub",
+      );
+      assert.equal(
+        persistedHubsAfterRun2.length,
+        2,
+        "next turn start must persist one post-compaction hub entry into session JSONL",
+      );
+
+      // Third turn retains the persisted hub without adding another entry
+      await promptAndWait("third turn retains persisted hub");
+      assert.equal(hubCopyIndices(mainRequests[4]!).length, 1);
+      const entriesAfterRun3 = await readEntries();
+      assert.equal(
+        entriesAfterRun3.filter((e) => e.type === "custom_message" && e.customType === "pstack-poteto-hub").length,
+        2,
+        "retained persisted hub must not duplicate on later turns",
+      );
+    } finally {
+      proc.stdin.end();
+      await new Promise<void>((resolve) => proc.once("exit", () => resolve()));
       server.close();
       rmSync(rootTmp, { recursive: true, force: true });
     }

@@ -9,12 +9,12 @@ import {
   resolvePstackConfigFile,
 } from "./config.js";
 import {
-  createHubAgentMessage,
   createHubCustomMessage,
   getEffectiveContextMessages,
   hasFullHubInMessage,
   hasFullHubInMessages,
   hasFullHubInText,
+  insertHubInStablePrefix,
   loadPotetoHub,
   MODE_ENTRY,
   MODE_STATUS,
@@ -107,7 +107,7 @@ export default function(pi: ExtensionAPI) {
     const hub = loadPotetoHub(root);
     if (!hub || hasFullHubInMessages(event.messages, hub.body)) return;
     return {
-      messages: [...event.messages, createHubAgentMessage(hub)],
+      messages: insertHubInStablePrefix(event.messages, hub),
     };
   });
 
