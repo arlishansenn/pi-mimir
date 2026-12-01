@@ -31,7 +31,7 @@ subagent({ name: "Fix retry regression", agent: "poteto-agent", task: "investiga
 
 - 57 skills under `skills/`, matching the upstream inventory minus Cursor-only `make-bot-ui` (`setup-pstack` adapted to `subagents_write_task_models`; prose adapted where the host differs). New in this sync: one-file `why`, `how`, `reflect`, and `architect` per upstream; `worker.md` kickoff rules for spawned agents; Orchestrate removed (figure-it-out covers program-scale work); statechart gained SANY error reporting with line/column and parent-border arrow drawing.
 - `poteto-agent` and `comment-sicko` agent definitions under `agents/`, published to pi-herdr-agents as a role pack.
-- Commands: `/skill:poteto-mode` (sticky Poteto Mode for the session).
+- Commands: `/poteto-mode [on|task|status|off]` (sticky Poteto Mode for the session; loads the full `poteto-mode` hub once whenever effective context lacks it, including after compaction) and `/skill:poteto-mode [task]` (one-shot invocation that leaves sticky mode unchanged).
 - Tools: none. Task tracking, session recall, and subagent model routing use the host environment (`set_tasks` family, `recall`, `subagents_write_task_models`).
 
 ## What's removed vs upstream

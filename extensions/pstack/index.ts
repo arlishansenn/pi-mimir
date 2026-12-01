@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { confirmUser, preferredAskTool } from "./interaction.js";
 import { registerPstackRoles } from "./roles.js";
 import {
@@ -8,8 +8,19 @@ import {
   detectPstackHost,
   resolvePstackConfigFile,
 } from "./config.js";
-
-const MODE_ENTRY = "pstack-mode";
+import {
+  createHubAgentMessage,
+  createHubCustomMessage,
+  getEffectiveContextMessages,
+  hasFullHubInMessage,
+  hasFullHubInMessages,
+  hasFullHubInText,
+  loadPotetoHub,
+  MODE_ENTRY,
+  MODE_STATUS,
+  parseModeCommand,
+  readPotetoModeFromBranch,
+} from "./mode.js";
 
 function packageRoot(): string {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -28,32 +39,32 @@ function knownExternalWrite(command: string): string | undefined {
   return patterns.find(([pattern]) => pattern.test(command))?.[1];
 }
 
+const MODE_COMPLETIONS = [
+  { value: "on", label: "on", description: "Enable sticky Poteto Mode without starting a task" },
+  { value: "off", label: "off", description: "Disable sticky Poteto Mode for this session" },
+  { value: "status", label: "status", description: "Show sticky Poteto Mode status" },
+];
+
 export default function(pi: ExtensionAPI) {
   registerPstackRoles(pi);
   const confirmExternalActions = confirmExternalActionsEnabled(resolvePstackConfigFile(detectPstackHost(pi)));
+  const root = packageRoot();
 
   let potetoMode = false;
 
-  pi.on("session_start", (_event, ctx) => {
-    potetoMode = false;
-    for (const entry of ctx.sessionManager.getBranch()) {
-      if (entry.type !== "custom") continue;
-      if (entry.customType === MODE_ENTRY)
-        potetoMode = Boolean((entry.data as { enabled?: boolean }).enabled);
-    }
+  function syncModeFromBranch(ctx: ExtensionContext) {
+    const entries = ctx.sessionManager?.getBranch?.() ?? [];
+    potetoMode = readPotetoModeFromBranch(entries);
     if (ctx.hasUI)
-      ctx.ui.setStatus(
-        "pstack-mode",
-        potetoMode ? "pstack: poteto mode" : undefined,
-      );
+      ctx.ui.setStatus(MODE_ENTRY, potetoMode ? MODE_STATUS : undefined);
+  }
+
+  pi.on("session_start", (_event, ctx) => {
+    syncModeFromBranch(ctx);
   });
 
-  pi.on("input", (event) => {
-    if (/^\/skill:poteto-mode(?:\s|$)/.test(event.text)) {
-      potetoMode = true;
-      pi.appendEntry(MODE_ENTRY, { enabled: true });
-    }
-    return { action: "continue" } as const;
+  pi.on("session_tree", (_event, ctx) => {
+    syncModeFromBranch(ctx);
   });
 
   pi.on("before_agent_start", (event, ctx) => {
@@ -62,16 +73,42 @@ export default function(pi: ExtensionAPI) {
       const ask = preferredAskTool(pi);
       if (ask) sections.push(`When you need user input, use the ${ask} tool.`);
     }
-    if (potetoMode)
+    let hubMessage: ReturnType<typeof createHubCustomMessage> | undefined;
+    if (potetoMode) {
+      const hub = loadPotetoHub(root);
+      const skillPath = hub?.filePath ?? path.join(root, "skills", "poteto-mode", "SKILL.md");
       sections.push(
-        `Pstack Poteto Mode is enabled for this session. Follow its persisted workflow: track non-trivial work in the session's task tools, select and read the matching playbook, delegate through the subagent tool when delegation helps, verify real behavior, and name only principles that changed a decision. The full skill is at ${path.join(packageRoot(), "skills/poteto-mode/SKILL.md")}.`,
+        `Pstack Poteto Mode is enabled for this session. Follow its persisted workflow: track non-trivial work in the session's task tools, select and read the matching playbook, delegate through the subagent tool when delegation helps, verify real behavior, and name only principles that changed a decision. The full skill is at ${skillPath}.`,
       );
+      if (hub) {
+        const triggerHasHub =
+          event.messageType === "custom"
+            ? hasFullHubInMessage(event.message, hub.body)
+            : typeof event.prompt === "string" && hasFullHubInText(event.prompt, hub.body);
+        const contextMessages = getEffectiveContextMessages(ctx.sessionManager);
+        if (!triggerHasHub && !hasFullHubInMessages(contextMessages, hub.body)) {
+          hubMessage = createHubCustomMessage(hub);
+        }
+      }
+    }
     if (!confirmExternalActions)
       sections.push(
         "The pstack external-action confirmation guard is disabled by config. Run recognized external commands (pushes, pull-request updates, merges, deployments) without asking. Still pause for irreversible writes: force-pushes to shared branches, deployments, data deletion, and customer messages.",
       );
-    if (sections.length === 0) return;
-    return { systemPrompt: `${event.systemPrompt}\n\n${sections.join("\n\n")}` };
+    if (sections.length === 0 && !hubMessage) return;
+    return {
+      ...(sections.length > 0 ? { systemPrompt: `${event.systemPrompt}\n\n${sections.join("\n\n")}` } : {}),
+      ...(hubMessage ? { message: hubMessage } : {}),
+    };
+  });
+
+  pi.on("context", (event) => {
+    if (!potetoMode) return;
+    const hub = loadPotetoHub(root);
+    if (!hub || hasFullHubInMessages(event.messages, hub.body)) return;
+    return {
+      messages: [...event.messages, createHubAgentMessage(hub)],
+    };
   });
 
   if (confirmExternalActions)
@@ -101,22 +138,49 @@ export default function(pi: ExtensionAPI) {
 
   pi.registerCommand("poteto-mode", {
     description:
-      "Enable or disable sticky pstack Poteto Mode for this session. Usage: /poteto-mode [task] | /poteto-mode off",
+      "Enable, inspect, or disable sticky pstack Poteto Mode for this session. Usage: /poteto-mode [on|task] | /poteto-mode status | /poteto-mode off",
+    getArgumentCompletions(prefix: string) {
+      const normalized = prefix.trim().toLowerCase();
+      const matches = MODE_COMPLETIONS.filter((item) => item.value.startsWith(normalized));
+      return matches.length > 0 ? matches : null;
+    },
     handler: async (args, ctx) => {
-      if (/^(off|disable|stop)$/i.test(args.trim())) {
+      const action = parseModeCommand(args);
+      if (action.kind === "status") {
+        if (!ctx.hasUI) return;
+        if (!potetoMode) {
+          ctx.ui.notify("Poteto Mode is disabled for this session.", "info");
+          return;
+        }
+        const hub = loadPotetoHub(root);
+        const loaded = hub
+          ? hasFullHubInMessages(getEffectiveContextMessages(ctx.sessionManager), hub.body)
+          : false;
+        ctx.ui.notify(
+          loaded
+            ? "Poteto Mode is enabled for this session (full hub loaded in active context)."
+            : "Poteto Mode is enabled for this session (full hub will load on the next turn).",
+          "info",
+        );
+        return;
+      }
+      if (action.kind === "off") {
         potetoMode = false;
         pi.appendEntry(MODE_ENTRY, { enabled: false });
-        ctx.ui.setStatus("pstack-mode", undefined);
-        ctx.ui.notify("Poteto Mode disabled for this session.", "info");
+        if (ctx.hasUI) {
+          ctx.ui.setStatus(MODE_ENTRY, undefined);
+          ctx.ui.notify("Poteto Mode disabled for this session.", "info");
+        }
         return;
       }
       potetoMode = true;
       pi.appendEntry(MODE_ENTRY, { enabled: true });
-      ctx.ui.setStatus("pstack-mode", "pstack: poteto mode");
-      pi.sendUserMessage(
-        `/skill:poteto-mode${args.trim() ? ` ${args.trim()}` : ""}`,
-        { deliverAs: "followUp" },
-      );
+      if (ctx.hasUI) ctx.ui.setStatus(MODE_ENTRY, MODE_STATUS);
+      if (action.kind === "on") {
+        if (ctx.hasUI) ctx.ui.notify("Poteto Mode enabled for this session.", "info");
+        return;
+      }
+      pi.sendUserMessage(action.task, { deliverAs: "followUp" });
     },
   });
 
