@@ -30,17 +30,30 @@ export function resolvePstackConfigFile(host: PstackHost, env: NodeJS.ProcessEnv
  return join(agentRoot, "pstack", "config.json");
 }
 
+function readPstackConfig(configFile: string): Record<string, unknown> | null {
+ try {
+  const parsed = JSON.parse(readFileSync(configFile, "utf8")) as unknown;
+  return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : null;
+ } catch {
+  return null;
+ }
+}
+
 /**
  * Load `confirmExternalActions` from the pstack config. Only an explicit
  * boolean `false` disables the external-action confirmation guard; a missing,
  * malformed, or otherwise-typed config keeps the guard enabled.
  */
 export function confirmExternalActionsEnabled(configFile: string): boolean {
- let config: Record<string, unknown> | null = null;
- try {
-  config = JSON.parse(readFileSync(configFile, "utf8")) as Record<string, unknown>;
- } catch {
-  return true;
- }
- return config?.confirmExternalActions !== false;
+ return readPstackConfig(configFile)?.confirmExternalActions !== false;
 }
+
+/**
+ * Load `enforceChinesePrBody` from the pstack config. Only an explicit
+ * boolean `false` disables the Chinese PR body guard; a missing, malformed,
+ * or otherwise-typed config keeps the guard enabled.
+ */
+export function enforceChinesePrBodyEnabled(configFile: string): boolean {
+ return readPstackConfig(configFile)?.enforceChinesePrBody !== false;
+}
+

@@ -49,6 +49,8 @@ For agent questions, pstack prefers the active `ask` tool on omp and `ask_user` 
 
 To run without approval prompts, set `confirmExternalActions` to `false` in the pstack config file: `$PI_CODING_AGENT_DIR/pstack/config.json` when that env var is set, otherwise `~/.omp/agent/pstack/config.json` under omp or `~/.pi/agent/pstack/config.json` under pi (same resolution as pi-headroom's settings). Restart the host after a config change. A missing, malformed, or non-boolean config keeps the guard enabled. With the guard disabled, agents are told to run recognized external commands without asking and still pause for irreversible writes (force-pushes to shared branches, deployments, data deletion, customer messages).
 
+By default (`enforceChinesePrBody: true`), the extension also blocks non-Chinese PR bodies on `gh pr create`, `gh pr edit`, `origin pr create`, and `origin pr edit` (including `--fill`, `--fill-first`, and `--fill-verbose` on create), even when `confirmExternalActions` is `false`. For legitimate English-only upstream or OSS pull requests, opt out by adding `<!-- allow-english-pr -->` (or `[allow-english-pr]`) to the body, prefixing the command with `PI_ALLOW_ENGLISH_PR=1`, or setting `"enforceChinesePrBody": false` in `pstack/config.json`.
+
 ## License and provenance
 
 Derived from Cursor's pstack, licensed under MIT. See [LICENSE](LICENSE).

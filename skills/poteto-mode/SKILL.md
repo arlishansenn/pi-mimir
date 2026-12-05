@@ -20,7 +20,7 @@ The remaining triggers live only here:
 - Starting any agent, whether a Task subagent or a Project worker → the first line of its kickoff is `Read <path>/worker.md before anything else.`, with `<path>` the absolute path of this skill's folder. The operator's rules live in skills that load only in the chat that invoked them, so they reach another agent no other way. Keep the rest of the kickoff to the goal and the task, plus this file's absolute path for a `poteto-agent`.
 - A fork you could settle by running something → prototype it per `playbooks/prototype.md` instead of asking.
 - Code → name the data shape first. Across a function boundary → **architect**. Fan-out → **swarm**. Bakeoff → **arena**. Contested design → **interrogate**.
-- Prose, your reply included → **unslop**. Docs, PR descriptions, commit messages → **technical-writing**.
+- Prose, your reply included → **unslop**. Docs, PR descriptions, commit messages → **technical-writing** (PR body language follows the user's language: Simplified Chinese by default with English technical terms; **technical-writing** must not override Chinese PR bodies into English).
 - Before commit → **unslop**. Before review → **no-comments**.
 - Shipping UI / IDE / CLI → drive the host's real surface with its browser or CLI tooling.
 - A number you measured → **benchmark-checklist**.
