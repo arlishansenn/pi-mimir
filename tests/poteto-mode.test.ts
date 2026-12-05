@@ -730,8 +730,26 @@ describe("pstack poteto-mode lifecycle", () => {
 
       mkdirSync(join(dir, "pstack"), { recursive: true });
       writeFileSync(join(dir, "pstack", "config.json"), '{"confirmExternalActions":false}', "utf8");
-      const disabledHarness = createHarness({ configDir: dir });
-      assert.equal(disabledHarness.events.has("tool_call"), false, "guard disabled by config");
+      const externalOffHarness = createHarness({ configDir: dir });
+      assert.equal(externalOffHarness.events.has("tool_call"), true, "PR language guard stays registered by default");
+      assert.equal(
+        await externalOffHarness.emit("tool_call", { toolName: "bash", input: { command: "git push" } }),
+        undefined,
+        "external-action confirmation is disabled when confirmExternalActions is false",
+      );
+      const prBlocked = await externalOffHarness.emit("tool_call", {
+        toolName: "bash",
+        input: { command: 'gh pr create --title "feat: x" --body "English PR body only."' },
+      }) as { block?: boolean } | undefined;
+      assert.equal(prBlocked?.block, true, "English PR body stays blocked when only confirmExternalActions is false");
+
+      writeFileSync(
+        join(dir, "pstack", "config.json"),
+        '{"confirmExternalActions":false,"enforceChinesePrBody":false}',
+        "utf8",
+      );
+      const allDisabledHarness = createHarness({ configDir: dir });
+      assert.equal(allDisabledHarness.events.has("tool_call"), false, "tool_call unregistered when both guards are disabled");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -800,7 +818,8 @@ describe("pstack poteto-mode lifecycle", () => {
   it("contains no hardcoded user paths in pstack mode sources", () => {
     const modeSrc = readFileSync(join(REPO_ROOT, "extensions", "pstack", "mode.ts"), "utf8");
     const indexSrc = readFileSync(join(REPO_ROOT, "extensions", "pstack", "index.ts"), "utf8");
-    for (const [name, src] of [["mode.ts", modeSrc], ["index.ts", indexSrc]] as const) {
+    const prGuardSrc = readFileSync(join(REPO_ROOT, "extensions", "pstack", "pr-language-guard.ts"), "utf8");
+    for (const [name, src] of [["mode.ts", modeSrc], ["index.ts", indexSrc], ["pr-language-guard.ts", prGuardSrc]] as const) {
       assert.equal(/\/Users\/|\/home\/|~\/\.pi\//.test(src), false, `${name} must not hardcode user paths`);
     }
   });

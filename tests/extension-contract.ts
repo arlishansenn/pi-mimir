@@ -13,6 +13,7 @@ import pstack from "../extensions/pstack/index.js";
 import {
  confirmExternalActionsEnabled,
  detectPstackHost,
+ enforceChinesePrBodyEnabled,
  resolvePstackConfigFile,
 } from "../extensions/pstack/config.js";
 
@@ -63,13 +64,18 @@ assert.equal(resolvePstackConfigFile("pi", {}), join(homedir(), ".pi", "agent", 
  try {
   write('{"confirmExternalActions":false}');
   assert.equal(confirmExternalActionsEnabled(file), false);
-  write('{"confirmExternalActions":true}');
+  assert.equal(enforceChinesePrBodyEnabled(file), true);
+  write('{"confirmExternalActions":true,"enforceChinesePrBody":false}');
   assert.equal(confirmExternalActionsEnabled(file), true);
-  write('{"confirmExternalActions":"false"}');
+  assert.equal(enforceChinesePrBodyEnabled(file), false);
+  write('{"confirmExternalActions":"false","enforceChinesePrBody":"false"}');
   assert.equal(confirmExternalActionsEnabled(file), true);
+  assert.equal(enforceChinesePrBodyEnabled(file), true);
   write("not json");
   assert.equal(confirmExternalActionsEnabled(file), true);
+  assert.equal(enforceChinesePrBodyEnabled(file), true);
   assert.equal(confirmExternalActionsEnabled(join(dir, "missing.json")), true);
+  assert.equal(enforceChinesePrBodyEnabled(join(dir, "missing.json")), true);
  } finally {
   rmSync(dir, { recursive: true, force: true });
  }
@@ -145,9 +151,24 @@ assert.equal(resolvePstackConfigFile("pi", {}), join(homedir(), ".pi", "agent", 
 
   mkdirSync(join(dir, "pstack"), { recursive: true });
   writeFileSync(join(dir, "pstack", "config.json"), '{"confirmExternalActions":false}', "utf8");
-  const disabled = startExtension();
-  assert.equal(disabled.events.has("tool_call"), false, "guard not registered when disabled");
-  const inject = disabled.events.get("before_agent_start") as (
+  const externalDisabled = startExtension();
+  assert.equal(externalDisabled.events.has("tool_call"), true, "PR language guard stays registered when only confirmExternalActions is false");
+  const prOnlyGate = externalDisabled.events.get("tool_call") as ToolHandler;
+  assert.equal(await prOnlyGate({ toolName: "bash", input: { command: "git push" } }, { hasUI: false }), undefined);
+  assert.equal(await prOnlyGate({ toolName: "bash", input: { command: "gh pr merge 1" } }, { hasUI: false }), undefined);
+  const prBlocked = (await prOnlyGate(
+   { toolName: "bash", input: { command: 'gh pr create --title "feat: x" --body "English PR body."' } },
+   { hasUI: false },
+  )) as { block?: boolean } | undefined;
+  assert.equal(prBlocked?.block, true, "English PR body blocked even when confirmExternalActions is false");
+  assert.equal(
+   await prOnlyGate(
+    { toolName: "bash", input: { command: 'gh pr create --title "feat: x" --body "修复 PR 描述语言检查逻辑并补充测试。"' } },
+    { hasUI: false },
+   ),
+   undefined,
+  );
+  const inject = externalDisabled.events.get("before_agent_start") as (
    event: { systemPrompt: string },
    ctx: { hasUI: boolean },
   ) => { systemPrompt: string } | undefined;
@@ -155,6 +176,14 @@ assert.equal(resolvePstackConfigFile("pi", {}), join(homedir(), ".pi", "agent", 
   assert.ok(injected, "guard-disabled note injected");
   assert.ok(injected.systemPrompt.startsWith("base\n\n"), "note appended to the existing system prompt");
   assert.match(injected.systemPrompt, /confirmation guard is disabled/);
+
+  writeFileSync(
+   join(dir, "pstack", "config.json"),
+   '{"confirmExternalActions":false,"enforceChinesePrBody":false}',
+   "utf8",
+  );
+  const allDisabled = startExtension();
+  assert.equal(allDisabled.events.has("tool_call"), false, "tool_call not registered when both guards are disabled");
  } finally {
   if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = previous;
