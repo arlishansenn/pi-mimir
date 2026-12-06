@@ -74,6 +74,7 @@ The default answer is `/skill:poteto-mode`, which runs most of the others when i
 | Know how code works now, or where new code should live | [`/skill:how`](../how/SKILL.md) |
 | Know why code is shaped this way, or where a number came from | [`/why`](../why/SKILL.md) |
 | Understand a change or subsystem, explained plainly | [`/skill:teach`](../teach/SKILL.md) |
+| Research external docs, APIs, or ecosystem comparisons with primary-source citations | [`/skill:research`](../research/SKILL.md) |
 | Catch up on their own recent work on a topic | [`/recall`](../recall/SKILL.md) |
 | Catch up on what changed in this chat since their last message, in plain words and small visuals, with every item waiting on them listed and decidable from the reply alone | [`/ketchup`](../ketchup/SKILL.md) |
 | Catch up like `/ketchup`, in a short subtitled video of slides, with the waiting calls as text under it | [`/ketchup-video`](../ketchup-video/SKILL.md) |
@@ -107,6 +108,7 @@ If a skill directory next to this one is missing from the table, read its frontm
 Close calls:
 
 - `/skill:how` explains what the code does. `/why` explains the reasons. `/skill:teach` runs one or both and explains the result plainly.
+- `/skill:how` and `/why` investigate this codebase. `/skill:research` runs primary-source external or multi-source investigations with `researcher` subagents. `/swarm` fans out parallel codebase execution or checks across slices of work.
 - `/arena` gives every worker the same brief and merges the best parts. `/swarm` splits work into slices or a race and returns one report.
 - `/interrogate` reviews the diff. `/blast-radius` looks for breakage outside the diff and proves the one fact that makes the change safe.
 - `/recall` rebuilds context across recent chats. `/ketchup` covers only this chat since the user's last message. Resuming one specific chat or branch is the Session pickup playbook.

@@ -77,7 +77,7 @@ const agentNames = readdirSync(BUNDLED_ROLES_DIR)
 
 assert.deepEqual(
  agentNames,
- ["comment-sicko.md", "poteto-agent.md"],
+ ["comment-sicko.md", "poteto-agent.md", "researcher.md"],
  "unexpected bundled roles",
 );
 
@@ -203,6 +203,65 @@ assert.equal(
  frontmatterValue("poteto-agent.md", "tools"),
  undefined,
  "poteto-agent must stay unrestricted",
+);
+
+const RESEARCHER_TOOLS = [
+ "read",
+ "grep",
+ "find",
+ "ls",
+ "bash",
+ "ffgrep",
+ "fffind",
+ "web_search",
+ "source_check",
+ "fetch_content",
+ "get_search_content",
+];
+
+assert.equal(
+ frontmatterValue("researcher.md", "spawning"),
+ "false",
+ "researcher is a read-only leaf",
+);
+assert.equal(
+ frontmatterValue("researcher.md", "auto-exit"),
+ "true",
+ "researcher must auto-exit",
+);
+assert.equal(
+ frontmatterValue("researcher.md", "system-prompt"),
+ "append",
+ "researcher must append system prompt",
+);
+assert.equal(
+ frontmatterValue("researcher.md", "model"),
+ undefined,
+ "researcher must not hardcode a model",
+);
+const researcherToolsRaw = frontmatterValue("researcher.md", "tools");
+assert.equal(
+ researcherToolsRaw,
+ RESEARCHER_TOOLS.join(", "),
+ "researcher must declare the exact 11-tool read/search/web allowlist",
+);
+const researcherToolList = (researcherToolsRaw ?? "")
+ .split(",")
+ .map((entry) => entry.trim());
+assert.equal(researcherToolList.length, 11);
+for (const forbidden of ["edit", "write", "subagent", "ask_user"]) {
+ assert.ok(
+  !researcherToolList.includes(forbidden),
+  `researcher must not enable ${forbidden}`,
+ );
+}
+const researcherContent = readFileSync(
+ path.join(BUNDLED_ROLES_DIR, "researcher.md"),
+ "utf8",
+);
+assert.ok(
+ !researcherContent.includes("/Users/"),
+ "researcher.md must not contain hardcoded /Users/ paths",
 );
 
 console.log(`pstack agents contract: ok (${agentNames.length} roles)`);
