@@ -102,3 +102,43 @@ test("poteto-mode, investigation playbook, and poteto-help wire in research", ()
     );
   }
 });
+
+test("poteto-help documents the non-pstack installed-skill discovery bridge", () => {
+  const potetoHelpPath = join(REPO_ROOT, "skills", "poteto-help", "SKILL.md");
+  const content = readFileSync(potetoHelpPath, "utf8");
+
+  assert.ok(
+    !content.includes("/Users/"),
+    "skills/poteto-help/SKILL.md must not contain hardcoded /Users/ paths",
+  );
+
+  const notInPstackMatch = /Not in pstack:\n([\s\S]*?)(?:\n## |\n*$)/.exec(
+    content,
+  );
+  assert.ok(
+    notInPstackMatch,
+    "skills/poteto-help/SKILL.md must contain a 'Not in pstack:' section",
+  );
+
+  const section = notInPstackMatch[1] ?? "";
+  assert.match(
+    section,
+    /\binstalled skills\b/i,
+    "Not in pstack section must direct scanning other installed skills",
+  );
+  assert.match(
+    section,
+    /\bdescription\b/i,
+    "Not in pstack section must mention matching installed skills by description",
+  );
+  assert.match(
+    section,
+    /external skill router/i,
+    "Not in pstack section must mention routing through an installed external skill router when available",
+  );
+  assert.match(
+    section,
+    /\/skill:poteto-mode\b/,
+    "Not in pstack section must note compatibility with /skill:poteto-mode",
+  );
+});
