@@ -117,6 +117,7 @@ Close calls:
 Not in pstack:
 
 - The host's own loop or watcher command drives long hunts.
+- Frontend and UI design, visual taste extraction, diagramming, and other domain or tool skills live outside pstack. When the user asks for a capability outside the table above, scan the session's other installed skills by description, or point them to an installed external skill router such as `/ask-matt`. Note that those skills combine freely with `/skill:poteto-mode`.
 
 ## Playbooks and principles
 
