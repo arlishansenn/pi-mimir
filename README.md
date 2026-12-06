@@ -1,6 +1,6 @@
 # pi-pstack
 
-A pi-mimir fork of [pstack](https://github.com/cursor/plugins/tree/main/pstack), for **pi and omp**. It keeps every upstream skill except the Cursor-platform-only `make-bot-ui` (57; `setup-pstack` is adapted to pi-herdr-agents routing instead of Cursor's model rule), the sticky Poteto Mode, and the bundled `poteto-agent` and `comment-sicko` agents — but it delegates through [pi-herdr-agents](https://github.com/giuseppecrj/pi-herdr-agents) instead of shipping its own `subagent` tool.
+A pi-mimir fork of [pstack](https://github.com/cursor/plugins/tree/main/pstack), for **pi and omp**. It keeps every upstream skill except the Cursor-platform-only `make-bot-ui` (57; `setup-pstack` is adapted to pi-herdr-agents routing instead of Cursor's model rule), adds bundled `tdd` and `research` skills, keeps sticky Poteto Mode, and ships the bundled `poteto-agent`, `comment-sicko`, and `researcher` agents, delegating through [pi-herdr-agents](https://github.com/giuseppecrj/pi-herdr-agents) instead of registering its own `subagent` tool.
 
 ## Install
 
@@ -29,8 +29,8 @@ subagent({ name: "Fix retry regression", agent: "poteto-agent", task: "investiga
 
 ## What's included
 
-- 57 skills under `skills/`, matching the upstream inventory minus Cursor-only `make-bot-ui` (`setup-pstack` adapted to `subagents_write_task_models`; prose adapted where the host differs). New in this sync: one-file `why`, `how`, `reflect`, and `architect` per upstream; `worker.md` kickoff rules for spawned agents; Orchestrate removed (figure-it-out covers program-scale work); statechart gained SANY error reporting with line/column and parent-border arrow drawing.
-- `poteto-agent` and `comment-sicko` agent definitions under `agents/`, published to pi-herdr-agents as a role pack.
+- 59 skills under `skills/`: the 57 upstream skills minus Cursor-only `make-bot-ui` (`setup-pstack` adapted to `subagents_write_task_models`; prose adapted where the host differs), plus bundled `/skill:tdd` and `/skill:research`. New in this sync: one-file `why`, `how`, `reflect`, and `architect` per upstream; `worker.md` kickoff rules for spawned agents; Orchestrate removed (figure-it-out covers program-scale work); statechart gained SANY error reporting with line/column and parent-border arrow drawing.
+- `poteto-agent`, `comment-sicko`, and read-only `researcher` agent definitions under `agents/`, published to pi-herdr-agents as a role pack.
 - Commands: `/poteto-mode [on|task|status|off]` (sticky Poteto Mode for the session; loads the full `poteto-mode` hub once whenever effective context lacks it, including after compaction) and `/skill:poteto-mode [task]` (one-shot invocation that leaves sticky mode unchanged).
 - Tools: none. Task tracking, session recall, and subagent model routing use the host environment (`set_tasks` family, `recall`, `subagents_write_task_models`).
 
