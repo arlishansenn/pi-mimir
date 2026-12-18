@@ -53,7 +53,7 @@ One document, one mode. Don't mix modes. Split and link instead.
 
 ## Leave no sentence open to two readings (Global English)
 
-Global English rules apply only to English prose; when the user's language is Chinese (default for PR bodies unless an upstream repo requires English), write concise Chinese prose and keep technical terms in English.
+Global English rules apply only to English prose; when the user's language is Chinese (default for PR title summaries and PR bodies unless an upstream repo requires English), write concise Chinese prose and keep technical terms in English.
 
 - Keep words like "only" and "not" next to the word they change.
 - Break up long noun strings.

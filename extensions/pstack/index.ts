@@ -6,10 +6,8 @@ import { registerPstackRoles } from "./roles.js";
 import {
   confirmExternalActionsEnabled,
   detectPstackHost,
-  enforceChinesePrBodyEnabled,
   resolvePstackConfigFile,
 } from "./config.js";
-import { inspectPrBashCommand } from "./pr-language-guard.js";
 import {
   createHubCustomMessage,
   getEffectiveContextMessages,
@@ -51,7 +49,6 @@ export default function(pi: ExtensionAPI) {
   registerPstackRoles(pi);
   const configFile = resolvePstackConfigFile(detectPstackHost(pi));
   const confirmExternalActions = confirmExternalActionsEnabled(configFile);
-  const enforceChinesePrBody = enforceChinesePrBodyEnabled(configFile);
   const root = packageRoot();
 
   let potetoMode = false;
@@ -115,18 +112,10 @@ export default function(pi: ExtensionAPI) {
     };
   });
 
-  if (enforceChinesePrBody || confirmExternalActions)
+  if (confirmExternalActions)
     pi.on("tool_call", async (event, ctx) => {
       if (event.toolName !== "bash") return;
       const input = event.input as { command?: string };
-      if (enforceChinesePrBody && input.command) {
-        const prBlock = inspectPrBashCommand(
-          input.command,
-          (ctx as { cwd?: string } | undefined)?.cwd,
-        );
-        if (prBlock) return prBlock;
-      }
-      if (!confirmExternalActions) return;
       const operation = input.command
         ? knownExternalWrite(input.command)
         : undefined;
