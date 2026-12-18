@@ -47,13 +47,3 @@ function readPstackConfig(configFile: string): Record<string, unknown> | null {
 export function confirmExternalActionsEnabled(configFile: string): boolean {
  return readPstackConfig(configFile)?.confirmExternalActions !== false;
 }
-
-/**
- * Load `enforceChinesePrBody` from the pstack config. Only an explicit
- * boolean `false` disables the Chinese PR body guard; a missing, malformed,
- * or otherwise-typed config keeps the guard enabled.
- */
-export function enforceChinesePrBodyEnabled(configFile: string): boolean {
- return readPstackConfig(configFile)?.enforceChinesePrBody !== false;
-}
-
